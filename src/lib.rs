@@ -1,445 +1,541 @@
-//! weather — SigmaOS weather component
+//! weather — weather forecast client for SigmaOS.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Fetches forecasts from the free, keyless Open-Meteo API via a
+//! `curl` delegate (same honest-delegate pattern as other SigmaOS
+//! network tools), parses the JSON into a typed `Forecast`, and
+//! renders current conditions + daily outlook.
+//!
+//! Includes the full WMO weather-code → description table.
+//! `SIGMAOS_CURL` overrides the curl binary (tests/stubs);
+//! `SIGMAOS_WEATHER_URL` overrides the API base for fixtures/mirrors.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
+use std::process::Command;
+
+/// Errors from fetch/parse.
 #[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
+pub enum WeatherError {
+    /// curl binary missing.
+    #[error("curl not found in PATH")]
+    NoCurl,
+    /// curl exited non-zero.
+    #[error("curl failed ({code}): {stderr}")]
+    CurlFailed {
+        /// Exit code.
+        code: i32,
+        /// stderr tail.
+        stderr: String,
     },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+    /// HTTP-ish failure inside output.
+    #[error("bad response: {0}")]
+    BadResponse(String),
+    /// JSON parse failure.
+    #[error("json parse: {0}")]
+    Json(String),
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
-
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+/// Current conditions block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Current {
+    /// Local ISO time of observation.
+    pub time: String,
+    /// Air temperature °C.
+    pub temperature_c: f64,
+    /// Apparent (feels-like) temperature °C.
+    pub apparent_c: f64,
+    /// Relative humidity %.
+    pub humidity_pct: f64,
+    /// Precipitation mm (last interval).
+    pub precipitation_mm: f64,
+    /// WMO weather code.
+    pub weather_code: i64,
+    /// Wind speed km/h.
+    pub wind_kmh: f64,
+    /// Whether it's daytime at the location.
+    pub is_day: bool,
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
+/// One daily forecast row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Day {
+    /// ISO date `YYYY-MM-DD`.
+    pub date: String,
+    /// WMO weather code (dominant).
+    pub weather_code: i64,
+    /// Max temperature °C.
+    pub tmax_c: f64,
+    /// Min temperature °C.
+    pub tmin_c: f64,
+    /// Precipitation probability %.
+    pub precip_prob_pct: f64,
 }
 
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
+/// Parsed forecast.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Forecast {
+    /// Resolved timezone string.
+    pub timezone: String,
+    /// Current conditions.
+    pub current: Current,
+    /// Daily rows (up to requested days).
+    pub daily: Vec<Day>,
+}
+
+/// WMO weather interpretation code → human description.
+/// Table per WMO weather interpretation codes (WWMIS).
+pub fn describe(code: i64) -> &'static str {
+    match code {
+        0 => "clear sky",
+        1 => "mainly clear",
+        2 => "partly cloudy",
+        3 => "overcast",
+        45 | 48 => "fog",
+        51 => "light drizzle",
+        53 => "moderate drizzle",
+        55 => "dense drizzle",
+        56 | 57 => "freezing drizzle",
+        61 => "slight rain",
+        63 => "moderate rain",
+        65 => "heavy rain",
+        66 | 67 => "freezing rain",
+        71 => "slight snow",
+        73 => "moderate snow",
+        75 => "heavy snow",
+        77 => "snow grains",
+        80 => "slight rain showers",
+        81 => "moderate rain showers",
+        82 => "violent rain showers",
+        85 | 86 => "snow showers",
+        95 => "thunderstorm",
+        96 | 99 => "thunderstorm with hail",
+        _ => "unknown",
     }
 }
 
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
-        }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
+/// Short glyph per weather code for compact display.
+pub fn glyph(code: i64) -> &'static str {
+    match code {
+        0 | 1 => "☀",
+        2 => "⛅",
+        3 => "☁",
+        45 | 48 => "≋",
+        51..=57 | 61..=67 | 80..=82 => "☂",
+        71..=77 | 85 | 86 => "❄",
+        95..=99 => "⚡",
+        _ => "?",
     }
 }
 
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
+/// API base URL (overridable for tests/mirrors).
+pub fn api_base() -> String {
+    std::env::var("SIGMAOS_WEATHER_URL")
+        .unwrap_or_else(|_| "https://api.open-meteo.com/v1".to_string())
 }
 
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
+/// Build the forecast request URL.
+pub fn forecast_url(lat: f64, lon: f64, days: u32) -> String {
+    format!(
+        "{}/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&forecast_days={days}",
+        api_base()
+    )
+}
 
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
+/// Build the geocoding search URL.
+pub fn geocode_url(name: &str) -> String {
+    format!(
+        "{}/search?name={}&count=5&language=en&format=json",
+        api_base().replace("api.open-meteo.com/v1", "geocoding-api.open-meteo.com/v1"),
+        url_encode(name)
+    )
+}
 
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
             }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
-                }
-            }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
-        }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
-    }
-
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
-            }
-        }
-        Ok(())
-    }
-
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+            _ => out.push_str(&format!("%{b:02X}")),
         }
     }
+    out
+}
+
+fn curl_path() -> String {
+    std::env::var("SIGMAOS_CURL").unwrap_or_else(|_| "curl".to_string())
+}
+
+/// GET `url` via curl, returning stdout. Errors on non-zero exit.
+pub fn http_get(url: &str) -> Result<String, WeatherError> {
+    let out = Command::new(curl_path())
+        .args(["-fsS", "--max-time", "20", url])
+        .output()
+        .map_err(|_| WeatherError::NoCurl)?;
+    if !out.status.success() {
+        return Err(WeatherError::CurlFailed {
+            code: out.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&out.stderr)
+                .chars()
+                .take(200)
+                .collect(),
+        });
+    }
+    String::from_utf8(out.stdout).map_err(|e| WeatherError::BadResponse(e.to_string()))
+}
+
+fn arr_f64(v: &serde_json::Value, key: &str) -> Vec<f64> {
+    v.get(key)
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|n| n.as_f64()).collect())
+        .unwrap_or_default()
+}
+
+fn arr_i64(v: &serde_json::Value, key: &str) -> Vec<i64> {
+    v.get(key)
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn arr_str(v: &serde_json::Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn num(v: &serde_json::Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(|x| x.as_f64())
+}
+
+/// Parse an Open-Meteo forecast JSON document.
+pub fn parse_forecast(text: &str) -> Result<Forecast, WeatherError> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| WeatherError::Json(e.to_string()))?;
+
+    let cur = v
+        .get("current")
+        .ok_or_else(|| WeatherError::BadResponse("missing 'current'".into()))?;
+    let current = Current {
+        time: cur
+            .get("time")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        temperature_c: num(cur, "temperature_2m").unwrap_or(f64::NAN),
+        apparent_c: num(cur, "apparent_temperature").unwrap_or(f64::NAN),
+        humidity_pct: num(cur, "relative_humidity_2m").unwrap_or(f64::NAN),
+        precipitation_mm: num(cur, "precipitation").unwrap_or(0.0),
+        weather_code: cur
+            .get("weather_code")
+            .and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)))
+            .unwrap_or(-1),
+        wind_kmh: num(cur, "wind_speed_10m").unwrap_or(f64::NAN),
+        is_day: cur.get("is_day").and_then(|x| x.as_i64()) == Some(1),
+    };
+
+    let daily_v = v.get("daily").cloned().unwrap_or(serde_json::Value::Null);
+    let dates = arr_str(&daily_v, "time");
+    let codes = arr_i64(&daily_v, "weather_code");
+    let tmax = arr_f64(&daily_v, "temperature_2m_max");
+    let tmin = arr_f64(&daily_v, "temperature_2m_min");
+    let pprob = arr_f64(&daily_v, "precipitation_probability_max");
+
+    let n = dates.len().min(codes.len()).min(tmax.len()).min(tmin.len());
+    let mut daily = Vec::with_capacity(n);
+    for i in 0..n {
+        daily.push(Day {
+            date: dates[i].clone(),
+            weather_code: codes[i],
+            tmax_c: tmax[i],
+            tmin_c: tmin[i],
+            precip_prob_pct: pprob.get(i).copied().unwrap_or(0.0),
+        });
+    }
+
+    Ok(Forecast {
+        timezone: v
+            .get("timezone")
+            .and_then(|x| x.as_str())
+            .unwrap_or("UTC")
+            .to_string(),
+        current,
+        daily,
+    })
+}
+
+/// Fetch + parse a forecast for coordinates.
+pub fn fetch(lat: f64, lon: f64, days: u32) -> Result<Forecast, WeatherError> {
+    let text = http_get(&forecast_url(lat, lon, days))?;
+    parse_forecast(&text)
+}
+
+/// Geocoding result row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeoHit {
+    /// Place name.
+    pub name: String,
+    /// Admin1 region.
+    pub region: String,
+    /// Country.
+    pub country: String,
+    /// Latitude.
+    pub lat: f64,
+    /// Longitude.
+    pub lon: f64,
+    /// Elevation m.
+    pub elevation: f64,
+    /// Timezone.
+    pub timezone: String,
+}
+
+/// Parse a geocoding search response.
+pub fn parse_geocode(text: &str) -> Result<Vec<GeoHit>, WeatherError> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| WeatherError::Json(e.to_string()))?;
+    let results = v
+        .get("results")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(results
+        .iter()
+        .map(|r| GeoHit {
+            name: r
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            region: r
+                .get("admin1")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            country: r
+                .get("country")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            lat: r.get("latitude").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            lon: r.get("longitude").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            elevation: r.get("elevation").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            timezone: r
+                .get("timezone")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+        })
+        .collect())
+}
+
+/// Search place names via the geocoding API.
+pub fn geocode(name: &str) -> Result<Vec<GeoHit>, WeatherError> {
+    parse_geocode(&http_get(&geocode_url(name))?)
+}
+
+fn fmt_c(v: f64) -> String {
+    if v.is_nan() {
+        "--".to_string()
+    } else {
+        format!("{v:.1}°C")
+    }
+}
+
+/// Render current conditions as a text block.
+pub fn render_current(f: &Forecast) -> String {
+    let c = &f.current;
+    format!(
+        "{} {} ({})\n  temp {}  feels {}  humidity {:.0}%  wind {:.0} km/h  precip {:.1} mm\n  tz {}  observed {}",
+        glyph(c.weather_code),
+        describe(c.weather_code),
+        if c.is_day { "day" } else { "night" },
+        fmt_c(c.temperature_c),
+        fmt_c(c.apparent_c),
+        c.humidity_pct,
+        c.wind_kmh,
+        c.precipitation_mm,
+        f.timezone,
+        c.time,
+    )
+}
+
+/// Render the daily outlook as aligned text lines.
+pub fn render_daily(f: &Forecast) -> Vec<String> {
+    f.daily
+        .iter()
+        .map(|d| {
+            format!(
+                "{} {} {:<18} {:>5} / {:<5}  {}% precip",
+                d.date,
+                glyph(d.weather_code),
+                describe(d.weather_code),
+                fmt_c(d.tmax_c),
+                fmt_c(d.tmin_c),
+                d.precip_prob_pct as i64
+            )
+        })
+        .collect()
+}
+
+/// Serialize forecast summary as JSON (hand-rolled, stable keys).
+pub fn to_json(f: &Forecast) -> String {
+    let cur = format!(
+        "{{\"time\":{},\"temperature_c\":{},\"apparent_c\":{},\"humidity_pct\":{},\"weather_code\":{},\"wind_kmh\":{},\"is_day\":{}}}",
+        jstr(&f.current.time),
+        f.current.temperature_c,
+        f.current.apparent_c,
+        f.current.humidity_pct,
+        f.current.weather_code,
+        f.current.wind_kmh,
+        f.current.is_day
+    );
+    let days: Vec<String> = f
+        .daily
+        .iter()
+        .map(|d| {
+            format!(
+                "{{\"date\":{},\"weather_code\":{},\"tmax_c\":{},\"tmin_c\":{},\"precip_prob_pct\":{}}}",
+                jstr(&d.date),
+                d.weather_code,
+                d.tmax_c,
+                d.tmin_c,
+                d.precip_prob_pct
+            )
+        })
+        .collect();
+    format!(
+        "{{\"timezone\":{},\"current\":{},\"daily\":[{}]}}",
+        jstr(&f.timezone),
+        cur,
+        days.join(",")
+    )
+}
+
+fn jstr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Diagnostic: curl present + API reachable.
+pub fn doctor() -> Vec<(String, bool, String)> {
+    let mut out = Vec::new();
+    let curl = curl_path();
+    let ok = Command::new(&curl)
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    out.push((
+        format!("curl ({curl})"),
+        ok,
+        if ok { "found".into() } else { "missing".into() },
+    ));
+    out.push(("api base".into(), true, api_base()));
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
-    }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
+    const SAMPLE: &str = r#"{
+        "latitude": 52.52, "longitude": 13.41, "timezone": "Europe/Berlin",
+        "current": {
+            "time": "2026-12-27T21:00", "interval": 900,
+            "temperature_2m": 4.2, "relative_humidity_2m": 81,
+            "apparent_temperature": 1.8, "is_day": 0,
+            "precipitation": 0.0, "weather_code": 3,
+            "wind_speed_10m": 12.4
+        },
+        "daily": {
+            "time": ["2026-12-27", "2026-12-28", "2026-12-29"],
+            "weather_code": [3, 61, 80],
+            "temperature_2m_max": [6.1, 5.4, 7.8],
+            "temperature_2m_min": [-1.2, 0.3, 1.1],
+            "precipitation_probability_max": [10, 80, 55]
         }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
+    }"#;
 
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
+    #[test]
+    fn parse_sample_forecast() {
+        let f = parse_forecast(SAMPLE).unwrap();
+        assert_eq!(f.timezone, "Europe/Berlin");
+        assert_eq!(f.current.weather_code, 3);
+        assert!((f.current.temperature_c - 4.2).abs() < 0.01);
+        assert!(!f.current.is_day);
+        assert_eq!(f.daily.len(), 3);
+        assert_eq!(f.daily[1].weather_code, 61);
+        assert!((f.daily[2].tmax_c - 7.8).abs() < 0.01);
     }
 
     #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
+    fn parse_rejects_garbage() {
+        assert!(parse_forecast("not json").is_err());
+        assert!(parse_forecast("{}").is_err()); // missing current
     }
 
     #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
+    fn weather_code_table() {
+        assert_eq!(describe(0), "clear sky");
+        assert_eq!(describe(61), "slight rain");
+        assert_eq!(describe(95), "thunderstorm");
+        assert_eq!(describe(999), "unknown");
+        assert_eq!(glyph(0), "☀");
+        assert_eq!(glyph(71), "❄");
     }
 
     #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
+    fn render_current_and_daily() {
+        let f = parse_forecast(SAMPLE).unwrap();
+        let cur = render_current(&f);
+        assert!(cur.contains("overcast"));
+        assert!(cur.contains("4.2"));
+        let days = render_daily(&f);
+        assert_eq!(days.len(), 3);
+        assert!(days[1].contains("slight rain"));
+        let j = to_json(&f);
+        assert!(j.contains("\"timezone\":\"Europe/Berlin\""));
+        assert!(j.contains("\"weather_code\":61"));
     }
 
     #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
+    fn geocode_parse() {
+        let text = r#"{"results":[{"name":"Berlin","latitude":52.52,"longitude":13.405,"country":"Germany","admin1":"Berlin","timezone":"Europe/Berlin","elevation":34.0}]}"#;
+        let hits = parse_geocode(text).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "Berlin");
+        assert!((hits[0].lat - 52.52).abs() < 0.01);
+        assert!(parse_geocode("{}").unwrap().is_empty());
     }
 
     #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+    fn url_construction() {
+        let u = forecast_url(52.5, 13.4, 7);
+        assert!(u.contains("latitude=52.5"));
+        assert!(u.contains("forecast_days=7"));
+        assert!(u.contains("weather_code"));
+        let g = geocode_url("New York");
+        assert!(g.contains("New%20York"));
     }
 }

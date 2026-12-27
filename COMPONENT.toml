@@ -1,17 +1,17 @@
 [component]
-name = "weather"
+name = "SigmaOS-weather"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
-description = "SigmaOS weather component"
-upstream = []
+description = "Weather forecast client — Open-Meteo current/forecast/search via curl delegate"
+upstream = ["Open-Meteo API (open-meteo.com) — free keyless weather data", "GNOME Weather — UX inspiration"]
 
 [contract]
-provides = ["component"]
-depends_on = []
+provides = ["sigmaos-weather", "weather_client"]
+depends_on = ["curl"]
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Beta"
+test_evidence = "14 tests (6 unit + 8 CLI); live-verified vs api.open-meteo.com (Berlin/NYC/geocode); clippy -D warnings clean"
+next_milestone = "Imperial units, reverse geocode, alerts, caching"
