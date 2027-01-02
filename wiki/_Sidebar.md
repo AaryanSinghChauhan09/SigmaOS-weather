@@ -1,6 +1,7 @@
 ## SigmaOS-weather
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-weather — Development Plan
 - [weather_Wiki](weather_Wiki.md) — SigmaOS-weather Component Wiki
 
 ## Fleet
