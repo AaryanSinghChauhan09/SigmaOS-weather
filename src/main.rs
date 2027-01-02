@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! sigmaos-weather — weather forecast CLI (Open-Meteo).
 
 use std::process::ExitCode;
